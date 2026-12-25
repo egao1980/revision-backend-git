@@ -1,0 +1,236 @@
+(in-package #:revision-backend-git/tests)
+
+;;; #13: remotes. CLONE-REPOSITORY, FETCH-REMOTE, PUSH-REMOTE against a local
+;;; bare repository reached through a file:// URL. Expected values come from
+;;; the real git, never from the backend.
+
+(defun file-url (repo)
+  "file:// URL of REPO's directory (no trailing slash)."
+  (concatenate 'string "file://"
+               (string-right-trim "/" (uiop:native-namestring (trepo-dir repo)))))
+
+(defun clone-dir (repo)
+  "A not yet existing directory under REPO's temp root (deleted with it)."
+  (merge-pathnames "clone/" (trepo-root repo)))
+
+(defun store-line (store &rest args)
+  "First line of STORE's git ARGS (via the public RUN-GIT)."
+  (string-right-trim '(#\Newline) (git:run-git store args)))
+
+(defun remote-ref (remote ref)
+  "Full id REF points at in the bare REMOTE, or NIL when it does not exist."
+  (let* ((out (git* remote (list "rev-parse" "--verify" "-q" ref) :ok '(0 1)))
+         (line (string-right-trim '(#\Newline) out)))
+    (and (plusp (length line)) line)))
+
+(defun find-update (ref updates)
+  (find ref updates :key #'git:remote-update-ref :test #'string=))
+
+(defun update= (update ref old new status)
+  (and (git:remote-update-p update)
+       (equal ref (git:remote-update-ref update))
+       (equal old (git:remote-update-old update))
+       (equal new (git:remote-update-new update))
+       (eq status (git:remote-update-status update))))
+
+(defmacro with-remote ((src remote ids) &body body)
+  "REMOTE: a bare repository. SRC: BUILD-LINEAR history (IDS its plist),
+`origin` = REMOTE's file:// URL, main pushed."
+  `(with-test-repo (,remote :bare t)
+     (with-test-repo (,src)
+       (let ((,ids (build-linear ,src)))
+         (declare (ignorable ,ids))
+         (git* ,src (list "remote" "add" "origin" (file-url ,remote)))
+         (git* ,src (list "push" "-q" "origin" "main"))
+         ,@body))))
+
+(defmacro with-clone ((store src remote &rest keys) &body body)
+  "STORE: CLONE-REPOSITORY of REMOTE into CLONE-DIR of SRC, closed afterwards."
+  `(let ((,store (git:clone-repository (file-url ,remote) (clone-dir ,src)
+                                       :env (store-env ,src) ,@keys)))
+     (declare (ignorable ,store))
+     (unwind-protect (progn ,@body)
+       (ignore-errors (git:close-git-store ,store)))))
+
+;;; ---- API shape ---------------------------------------------------------
+
+(deftest remote-api-shape
+  (ok (subtypep 'git:push-rejected 'rev:revision-error)
+      "PUSH-REJECTED is a revision-protocol REVISION-ERROR")
+  (ok (fboundp 'git:clone-repository))
+  (ok (fboundp 'git:fetch-remote))
+  (ok (fboundp 'git:push-remote)))
+
+;;; ---- clone -------------------------------------------------------------
+
+(deftest clone-repository-basics
+  (with-remote (src remote k)
+    (with-clone (s src remote)
+      (ok (git:git-store-p s) "a GIT-STORE on the new repository")
+      (ok (not (git:git-store-bare-p s)))
+      (ok (equal (uiop:native-namestring (truename (clone-dir src)))
+                 (uiop:native-namestring (git:git-store-path s)))
+          "store path = the clone's top-level")
+      (ok (equal (getf k :c3) (store-line s "rev-parse" "HEAD")) "HEAD = remote main")
+      (ok (equal "refs/heads/main" (store-line s "symbolic-ref" "HEAD")))
+      (ok (equal (getf k :c3) (store-line s "rev-parse" "refs/remotes/origin/main")))
+      (ok (equal (file-url remote) (store-line s "config" "remote.origin.url"))
+          "origin is the URL given"))))
+
+(deftest clone-repository-options
+  (with-remote (src remote k)
+    (git* src (list "push" "-q" "origin" (format nil "~a:refs/heads/side" (getf k :c2))))
+    (with-clone (s src remote :bare t)
+      (ok (git:git-store-bare-p s) ":BARE T: a bare repository")
+      (ok (null (git:git-store-path s)))
+      (ok (equal (getf k :c3) (store-line s "rev-parse" "refs/heads/main"))))
+    (uiop:delete-directory-tree (clone-dir src) :validate t)
+    (with-clone (s src remote :branch "side")
+      (ok (equal (getf k :c2) (store-line s "rev-parse" "HEAD")) ":BRANCH checks it out")
+      (ok (equal "refs/heads/side" (store-line s "symbolic-ref" "HEAD"))))
+    (uiop:delete-directory-tree (clone-dir src) :validate t)
+    (with-clone (s src remote :depth 1)
+      (ok (equal "1" (store-line s "rev-list" "--count" "HEAD")) ":DEPTH 1: one commit"))
+    (uiop:delete-directory-tree (clone-dir src) :validate t)
+    (with-clone (s src remote :permit-force t)
+      (ok (rev:permit-force-p s "main") ":PERMIT-FORCE goes to the store"))))
+
+(deftest clone-repository-failures
+  (with-remote (src remote k)
+    (ok (signals (git:clone-repository (file-url remote) (trepo-dir src)
+                                       :env (store-env src))
+                 'git:git-command-error)
+        "a non-empty target directory")
+    (ok (signals (git:clone-repository (concatenate 'string (file-url remote) "-missing")
+                                       (clone-dir src) :env (store-env src))
+                 'git:git-command-error)
+        "a URL with no repository")))
+
+;;; ---- fetch -------------------------------------------------------------
+
+(deftest fetch-remote-updates
+  (with-remote (src remote k)
+    (with-clone (s src remote)
+      (ok (null (git:fetch-remote s)) "nothing new: NIL")
+      (put-file src "d.txt" (lines "dee"))
+      (let ((c4 (commit-all src "fourth" :at (+ +t0+ 400))))
+        (git* src (list "push" "-q" "origin" "main"))
+        (let ((updates (git:fetch-remote s)))
+          (ok (= 1 (length updates)))
+          (ok (update= (first updates) "refs/remotes/origin/main" (getf k :c3) c4 :fast-forward)
+              "fast-forward: old and new full ids"))
+        (ok (equal c4 (store-line s "rev-parse" "refs/remotes/origin/main")))
+        (ok (null (git:fetch-remote s)) "a second fetch lists nothing")
+        (git* src (list "push" "-q" "origin" (format nil "~a:refs/heads/side" (getf k :c2))))
+        (let ((updates (git:fetch-remote s :remote "origin")))
+          (ok (= 1 (length updates)))
+          (ok (update= (first updates) "refs/remotes/origin/side" nil (getf k :c2) :new)
+              "a new ref: old NIL"))
+        ;; remote: side deleted, main rewound to c2 (non-fast-forward)
+        (git* src (list "push" "-q" "origin" ":refs/heads/side"))
+        (git* src (list "push" "-q" "-f" "origin" (format nil "~a:refs/heads/main" (getf k :c2))))
+        (let ((updates (git:fetch-remote s :prune t)))
+          (ok (= 2 (length updates)))
+          (ok (update= (find-update "refs/remotes/origin/side" updates)
+                       "refs/remotes/origin/side" (getf k :c2) nil :deleted)
+              ":PRUNE T: a pruned ref, new NIL")
+          (ok (update= (find-update "refs/remotes/origin/main" updates)
+                       "refs/remotes/origin/main" c4 (getf k :c2) :forced)
+              "a forced update"))))))
+
+(deftest fetch-remote-refspecs-and-failures
+  (with-remote (src remote k)
+    (with-clone (s src remote)
+      (let ((updates (git:fetch-remote s :refspecs '("refs/heads/main:refs/heads/copy"))))
+        (ok (= 1 (length updates)))
+        (ok (update= (first updates) "refs/heads/copy" nil (getf k :c3) :new)
+            "REFSPECS are git refspecs"))
+      (ok (equal (getf k :c3) (store-line s "rev-parse" "refs/heads/copy")))
+      (ok (signals (git:fetch-remote s :remote "nope") 'git:git-command-error)
+          "an unknown remote"))))
+
+;;; ---- push --------------------------------------------------------------
+
+(deftest push-remote-updates
+  (with-remote (src remote k)
+    (put-file src "d.txt" (lines "dee"))
+    (let ((c4 (commit-all src "fourth" :at (+ +t0+ 400))))
+      (with-store (s src)
+        (let ((updates (git:push-remote s :refspecs '("main"))))
+          (ok (= 1 (length updates)))
+          (ok (update= (first updates) "refs/heads/main" (getf k :c3) c4 :fast-forward)
+              "fast-forward: old = the remote's id before the push"))
+        (ok (equal c4 (remote-ref remote "refs/heads/main")))
+        (let ((updates (git:push-remote s :refspecs '("main"))))
+          (ok (update= (first updates) "refs/heads/main" c4 c4 :up-to-date)
+              "an unchanged ref is listed :UP-TO-DATE"))
+        (let ((updates (git:push-remote s :remote "origin" :refspecs '("main:refs/heads/side"))))
+          (ok (update= (first updates) "refs/heads/side" nil c4 :new) "a new ref: old NIL"))
+        (ok (equal c4 (remote-ref remote "refs/heads/side")))
+        (let ((updates (git:push-remote s :refspecs '(":refs/heads/side"))))
+          (ok (update= (first updates) "refs/heads/side" c4 nil :deleted) "a deleted ref: new NIL"))
+        (ok (null (remote-ref remote "refs/heads/side")))
+        (ok (signals (git:push-remote s) 'type-error) "REFSPECS is required")
+        (ok (signals (git:push-remote s :refspecs '()) 'type-error))))))
+
+(deftest push-remote-rejected
+  (with-remote (src remote k)
+    (put-file src "d.txt" (lines "dee"))
+    (let ((c4 (commit-all src "fourth" :at (+ +t0+ 400))))
+      (git* src (list "push" "-q" "origin" "main"))
+      ;; local main diverges from the remote's c4
+      (git* src (list "reset" "-q" "--hard" (getf k :c2)))
+      (put-file src "e.txt" (lines "ee"))
+      (let ((c5 (commit-all src "diverged" :at (+ +t0+ 500))))
+        (with-store (s src)
+          (let ((c (capture-condition (git:push-rejected)
+                     (git:push-remote s :refspecs '("main")))))
+            (ok (typep c 'git:push-rejected) "non-fast-forward: PUSH-REJECTED")
+            (ok (typep c 'rev:revision-error))
+            (ok (equal "origin" (git:push-rejected-remote c)))
+            (ok (equal "refs/heads/main" (git:push-rejected-ref c)))
+            (ok (equal "non-fast-forward" (git:push-rejected-reason c))))
+          (ok (equal c4 (remote-ref remote "refs/heads/main")) "the remote is unchanged")
+          (ok (not (member 'rev:force
+                           (restart-names-in 'git:push-rejected
+                                             (lambda () (git:push-remote s :refspecs '("main"))))))
+              "no FORCE restart without :PERMIT-FORCE"))
+        (with-store (s src :permit-force (lambda (ref) (string= ref "side")))
+          (ok (not (member 'rev:force
+                           (restart-names-in 'git:push-rejected
+                                             (lambda () (git:push-remote s :refspecs '("main"))))))
+              "PERMIT-FORCE-P is asked with the refspec's destination"))
+        (with-store (s src :permit-force t)
+          (let ((updates (handler-bind ((git:push-rejected
+                                          (lambda (c) (invoke-restart (find-restart 'rev:force c)))))
+                           (git:push-remote s :refspecs '("main")))))
+            (ok (= 1 (length updates)))
+            (ok (update= (first updates) "refs/heads/main" c4 c5 :forced)
+                "FORCE retries with a lease on the id seen: :FORCED"))
+          (ok (equal c5 (remote-ref remote "refs/heads/main"))))))))
+
+;;; ---- progress ----------------------------------------------------------
+
+(deftest remote-progress
+  (with-remote (src remote k)
+    (let ((calls '()))
+      (with-clone (s src remote :progress (lambda (phase done total)
+                                            (push (list phase done total) calls)))
+        (let ((receiving (remove "Receiving objects" calls :key #'first :test-not #'string=)))
+          (ok receiving "clone reports Receiving objects")
+          (ok (every (lambda (c) (and (integerp (second c)) (integerp (third c))
+                                      (<= 0 (second c) (third c))))
+                     calls)
+              "DONE and TOTAL are integers, DONE <= TOTAL")
+          (ok (some (lambda (c) (= (second c) (third c))) receiving) "it reaches TOTAL")
+          (ok (notany (lambda (c) (uiop:string-prefix-p "remote:" (first c))) calls)
+              "PHASE has no remote: prefix"))))
+    (put-file src "d.txt" (lines "dee"))
+    (commit-all src "fourth" :at (+ +t0+ 400))
+    (let ((calls '()))
+      (with-store (s src)
+        (git:push-remote s :refspecs '("main")
+                           :progress (lambda (phase done total)
+                                       (push (list phase done total) calls))))
+      (ok (find "Writing objects" calls :key #'first :test #'string=)
+          "push reports Writing objects"))))

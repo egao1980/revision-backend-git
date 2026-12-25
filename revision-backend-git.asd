@@ -52,7 +52,8 @@
                (:file "worktree-test")
                (:file "replay-test")
                ;; 0.5.0
-               (:file "v05-test"))
+               (:file "v05-test")
+               (:file "remote-test"))
   :perform (test-op (o c)
              (unless (symbol-call :rove :run c)
                (error "tests failed for ~A" (component-name c)))))
