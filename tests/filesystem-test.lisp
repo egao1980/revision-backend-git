@@ -73,6 +73,37 @@
           (ok (set= '("/src/main.lisp")
                     (mapcar #'pathlib:as-posix (pathlib:rglob "/" "*.lisp")))))))))
 
+(deftest walk-with-limit
+  ;; #15: FS-WALK takes cl-stack-pathlib's :LIMIT (at most LIMIT listed files
+  ;; and directories, breadth-first).
+  (with-test-repo (r)
+    (let ((k (build-content r)))
+      (with-store (s r)
+        (with-revision-fs (fs s (getf k :k2))
+          (flet ((entries (triples)
+                   (loop for (nil files dirs) in triples
+                         sum (+ (length files) (length dirs))))
+                 (files (triples)
+                   (loop for (nil fs nil) in triples
+                         nconc (mapcar #'pathlib:as-posix fs))))
+            (let* ((all (pathlib:walk "/"))
+                   (total (entries all))
+                   (top (length (pathlib:iterdir "/"))))
+              (ok (null (pathlib:walk "/" :limit 0)))
+              (ok (signals (pathlib:walk "/" :limit -1) 'type-error))
+              (let ((one (pathlib:walk "/" :limit top)))
+                (ok (= 1 (length one)) "the root fills the budget")
+                (ok (= top (entries one))))
+              (ok (= 3 (entries (pathlib:walk "/" :limit 3))))
+              (ok (= (1+ top) (entries (pathlib:walk "/" :limit (1+ top)))))
+              (let ((big (pathlib:walk "/" :limit (+ total 10))))
+                (ok (= total (entries big)))
+                (ok (set= (files all) (files big)) "a large budget lists every file"))
+              (let ((up (pathlib:walk "/" :limit (+ total 10) :top-down nil)))
+                (ok (equal "/" (pathlib:as-posix (first (car (last up)))))
+                    "bottom-up puts the root triple last"))
+              (ok (= 2 (entries (pathlib:fs-walk fs #p"/" :limit 2)))))))))))
+
 (deftest stat-and-hash
   (with-test-repo (r)
     (let ((k (build-content r)))
