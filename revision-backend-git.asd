@@ -1,6 +1,6 @@
 (defsystem "revision-backend-git"
-  :version "0.5.2"
-  :description "revision-protocol backend over the git CLI: commits as revisions, branches and tags as refs with update-ref CAS, graph walks via rev-list, state diffs via diff-tree / git diff and diff-protocol, working-copy drift and capture, a read-only cl-stack-pathlib filesystem per revision; V1: projections (trees and linked worktrees), merges via merge-tree, transition plans on the working copy, linked worktrees, replay"
+  :version "0.6.0"
+  :description "revision-protocol backend over the git CLI: commits as revisions, branches and tags as refs with update-ref CAS, graph walks via rev-list, state diffs via diff-tree / git diff and diff-protocol, working-copy drift and capture, a read-only cl-stack-pathlib filesystem per revision; V1: projections (trees and linked worktrees), merges via merge-tree, transition plans on the working copy, linked worktrees, replay; remotes: clone, fetch, push with lease-guarded force"
   :author "Nikolai Matiushev"
   :license "MIT"
   :depends-on ((:version "revision-protocol" "0.4.0")
@@ -22,7 +22,8 @@
                (:file "filesystem")
                (:file "projection")
                (:file "plan")
-               (:file "worktree"))
+               (:file "worktree")
+               (:file "remote"))
   :in-order-to ((test-op (test-op "revision-backend-git/tests"))))
 
 (defsystem "revision-backend-git/tests"

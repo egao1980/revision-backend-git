@@ -209,6 +209,21 @@ refs are linearizable with respect to each other and to other git processes
   "T when X is a GIT-STORE."
   (typep x 'git-store))
 
+(defun %checked-git (git env)
+  "GIT (string or pathname) and ENV (alist) normalised, then the version check
+of MAKE-GIT-STORE → (values program env version). VC-TOOL-VERSION-ERROR as
+described there; no other git command runs first."
+  (let* ((program (if (pathnamep git) (uiop:native-namestring git) git))
+         (env (mapcar (lambda (e) (cons (string (car e)) (string (cdr e)))) env))
+         (version (%probe-version program))
+         (required *minimum-git-version*))
+    (cond ((null version)
+           (error 'vc-tool-version-error :tool "git" :found nil :required required))
+          ((%version< version (parse-git-version required))
+           (error 'vc-tool-version-error :tool "git" :found (%version-string version)
+                                         :required required)))
+    (values program env version)))
+
 (defun make-git-store (path &key (git *git-program*) env permit-force)
   "→ GIT-STORE over the repository at PATH (a string or pathname naming a
 directory inside a non-bare worktree — usually its top-level — or a bare
@@ -235,15 +250,7 @@ PERMIT-FORCE-P, the gate of the FORCE restart."
   (check-type path (or string pathname))
   (check-type git (or string pathname))
   (check-type permit-force (or boolean function))
-  (let* ((program (if (pathnamep git) (uiop:native-namestring git) git))
-         (env (mapcar (lambda (e) (cons (string (car e)) (string (cdr e)))) env))
-         (version (%probe-version program))
-         (required *minimum-git-version*))
-    (cond ((null version)
-           (error 'vc-tool-version-error :tool "git" :found nil :required required))
-          ((%version< version (parse-git-version required))
-           (error 'vc-tool-version-error :tool "git" :found (%version-string version)
-                                         :required required)))
+  (multiple-value-bind (program env version) (%checked-git git env)
     (let* ((native (uiop:native-namestring
                     (uiop:ensure-directory-pathname (uiop:ensure-absolute-pathname
                                                      (if (stringp path)
