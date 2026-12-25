@@ -90,4 +90,17 @@
    #:replay-revisions
    #:replay-conflict
    #:replay-conflict-revision
-   #:replay-conflict-onto))
+   #:replay-conflict-onto
+   #:clone-repository
+   #:fetch-remote
+   #:push-remote
+   #:remote-update
+   #:remote-update-p
+   #:remote-update-ref
+   #:remote-update-old
+   #:remote-update-new
+   #:remote-update-status
+   #:push-rejected
+   #:push-rejected-remote
+   #:push-rejected-ref
+   #:push-rejected-reason))
