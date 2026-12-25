@@ -171,10 +171,18 @@ empty .gitconfig; the repo has user.name \"Test User\", user.email
 (defun delete-test-repo (repo)
   (ignore-errors (uiop:delete-directory-tree (trepo-root repo) :validate t)))
 
+(defvar *test-repo-keys* '()
+  "MAKE-TEST-REPO keys for the next TEST-REPO fixture (bound by WITH-TEST-REPO).")
+
+(fix:deffixture test-repo ()
+  "A fresh throwaway repository (MAKE-TEST-REPO with *TEST-REPO-KEYS*), deleted afterwards."
+  (let ((repo (apply #'make-test-repo *test-repo-keys*)))
+    (fix:yield repo)
+    (delete-test-repo repo)))
+
 (defmacro with-test-repo ((var &rest keys) &body body)
-  `(let ((,var (make-test-repo ,@keys)))
-     (unwind-protect (progn ,@body)
-       (delete-test-repo ,var))))
+  `(let ((*test-repo-keys* (list ,@keys)))
+     (fix:with-fixture (,var test-repo) ,@body)))
 
 (defun repo-file (repo relative)
   (merge-pathnames relative (trepo-dir repo)))
@@ -237,10 +245,22 @@ config …), never the user's."
 (defun open-store (repo &rest keys)
   (apply #'git:make-git-store (trepo-dir repo) :env (store-env repo) keys))
 
+(defvar *store-repo* nil
+  "The repository the next GIT-STORE fixture opens (bound by WITH-STORE).")
+
+(defvar *store-keys* '()
+  "OPEN-STORE keys for the next GIT-STORE fixture (bound by WITH-STORE).")
+
+(fix:deffixture git-store ()
+  "A git store opened on *STORE-REPO* with *STORE-KEYS*, closed afterwards."
+  (let ((store (apply #'open-store *store-repo* *store-keys*)))
+    (fix:yield store)
+    (ignore-errors (git:close-git-store store))))
+
 (defmacro with-store ((var repo &rest keys) &body body)
-  `(let ((,var (open-store ,repo ,@keys)))
-     (unwind-protect (progn ,@body)
-       (ignore-errors (git:close-git-store ,var)))))
+  `(let ((*store-repo* ,repo)
+         (*store-keys* (list ,@keys)))
+     (fix:with-fixture (,var git-store) ,@body)))
 
 (defmacro with-repo-store ((repo-var store-var &rest repo-keys) setup &body body)
   "Fresh repo REPO-VAR, run SETUP (a form using REPO-VAR), then BODY with

@@ -4,4 +4,5 @@
                     (#:rev #:revision-protocol)
                     (#:diff #:diff-protocol)
                     (#:dt #:datetime-protocol)
-                    (#:pathlib #:cl-stack-pathlib)))
+                    (#:pathlib #:cl-stack-pathlib)
+                    (#:fix #:rove-fixtures)))
