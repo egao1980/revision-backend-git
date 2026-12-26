@@ -162,17 +162,52 @@ parentheses of the summary (NIL when none)."
                               (let ((s (string-trim '(#\Space) summary)))
                                 (and (plusp (length s)) s)))))))
 
-(defun %ls-remote (store remote)
-  "`git ls-remote -- REMOTE` → EQUAL hash table full ref → id (peeled `^{}`
-lines skipped)."
+(defun %ls-remote (store remote url)
+  "`git ls-remote -- URL` → EQUAL hash table full ref → id (peeled `^{}` lines
+skipped). A failure names REMOTE: URL may hold a password."
   (let ((table (make-hash-table :test 'equal)))
-    (dolist (raw (%lines (%git store (list "ls-remote" "--" remote))) table)
-      (let* ((line (%strip-cr raw))
-             (tab (position #\Tab line)))
-        (when tab
-          (let ((ref (subseq line (1+ tab))))
-            (unless (uiop:string-suffix-p ref "^{}")
-              (setf (gethash ref table) (subseq line 0 tab)))))))))
+    (multiple-value-bind (out code err)
+        (%git store (list "ls-remote" "--" url) :ok '(0 128))
+      (unless (eql code 0)
+        (error 'git-command-error :command (list "ls-remote" "--" remote)
+                                  :exit-code code :stderr err))
+      (dolist (raw (%lines out) table)
+        (let* ((line (%strip-cr raw))
+               (tab (position #\Tab line)))
+          (when tab
+            (let ((ref (subseq line (1+ tab))))
+              (unless (uiop:string-suffix-p ref "^{}")
+                (setf (gethash ref table) (subseq line 0 tab))))))))))
+
+(defun %push-urls (store remote)
+  "Where a push to REMOTE goes: its push URLs, or (REMOTE) when that is the one
+it fetches from, or a URL itself."
+  (flet ((urls (&rest options)
+           (multiple-value-bind (out code)
+               (%git store (append '("remote" "get-url") options (list "--" remote))
+                     :ok '(0 2 128))
+             (when (eql code 0)
+               (remove "" (mapcar #'%strip-cr (%lines out)) :test #'string=)))))
+    (let ((push-urls (urls "--push" "--all")))
+      (if (or (null push-urls) (equal push-urls (urls)))
+          (list remote)
+          (remove-duplicates push-urls :test #'string= :from-end t)))))
+
+(defun %pushed-ids (store remote)
+  "(values SEEN DIFFERING): the %LS-REMOTE table of the repository a push to
+REMOTE goes to (the first of several), and the refs that do not have the same
+id in all of them: no one lease holds for these."
+  (destructuring-bind (seen &rest others)
+      (mapcar (lambda (url) (%ls-remote store remote url)) (%push-urls store remote))
+    (let ((differing '()))
+      (dolist (other others)
+        (flet ((compare (ref id)
+                 (declare (ignore id))
+                 (unless (equal (gethash ref seen) (gethash ref other))
+                   (pushnew ref differing :test #'string=))))
+          (maphash #'compare seen)
+          (maphash #'compare other)))
+      (values seen differing))))
 
 (defun %unforced (refspec)
   "REFSPEC without its leading `+`s: git never forces it on its own."
@@ -189,9 +224,12 @@ last `:` (the whole when there is none)."
 pushes the matching branches)."
   (and (> (length refspec) 1) (char= (char refspec 0) #\:)))
 
-(defun %seen-ref (seen written)
-  "The full ref in the %LS-REMOTE table SEEN that WRITTEN names, or WRITTEN."
-  (or (find-if (lambda (full) (nth-value 1 (gethash full seen)))
+(defun %seen-ref (seen differing written)
+  "The full ref in the %PUSHED-IDS SEEN or DIFFERING that WRITTEN names, or
+WRITTEN."
+  (or (find-if (lambda (full)
+                 (or (nth-value 1 (gethash full seen))
+                     (find full differing :test #'string=)))
                (mapcar (lambda (prefix) (concatenate 'string prefix written))
                        '("" "refs/" "refs/tags/" "refs/heads/")))
       written))
@@ -243,6 +281,15 @@ rejected ENTRY."
            (%rev-parse-verify store from)))
      status)))
 
+(defun %one-per-ref (entries)
+  "ENTRIES with one per destination: git lists a ref once per push URL. A
+rejection counts first, `up to date` last."
+  (flet ((rank (entry)
+           (case (first entry) (:rejected 0) (:up-to-date 2) (t 1))))
+    (loop for ref in (remove-duplicates (mapcar #'third entries) :test #'string= :from-end t)
+          collect (first (stable-sort (remove ref entries :key #'third :test-not #'string=)
+                                      #'< :key #'rank)))))
+
 (defun %push-once (store remote refspecs progress leases &key dry-run)
   "One `git push --porcelain` → list of %PARSE-PUSH-PORCELAIN entries. Exit 1
 is accepted when a ref was rejected; without one (a source that matches
@@ -259,7 +306,7 @@ nothing, deleting an absent ref) it is a GIT-COMMAND-ERROR."
     (multiple-value-bind (out code err)
         (%remote-run (%git-store-program store) (%git-store-env store)
                      (%store-directory store) args progress :ok '(0 1))
-      (let ((entries (%parse-push-porcelain out)))
+      (let ((entries (%one-per-ref (%parse-push-porcelain out))))
         (unless (or (eql code 0) (find :rejected entries :key #'first))
           (error 'git-command-error :command args :exit-code code :stderr err))
         entries))))
@@ -292,9 +339,8 @@ for REMOTE (`remote.REMOTE.push`, or the old $GIT_DIR/remotes/REMOTE file). A
   "The --force-with-lease value for the full REF: the id SEEN, or absent."
   (format nil "~a:~a" ref (or (gethash ref seen) "")))
 
-(defun %rejected-error (remote entry)
-  (error 'push-rejected :remote remote :ref (third entry)
-                        :reason (or (fourth entry) "rejected")))
+(defun %rejected-error (remote ref reason)
+  (error 'push-rejected :remote remote :ref ref :reason (or reason "rejected")))
 
 ;;; ---- public ----------------------------------------------------------------
 
@@ -352,9 +398,10 @@ signals GIT-COMMAND-ERROR. PROGRESS as in CLONE-REPOSITORY."
 (defun push-remote (store &key (remote "origin") refspecs progress)
   "`git push --porcelain -- REMOTE REFSPECS…` → fresh list of REMOTE-UPDATE,
 one per ref git reported, up-to-date ones included (REF the remote's full
-destination ref, OLD the id `git ls-remote REMOTE` showed before the push,
-NEW the full commit id of the source, NIL for a deletion). REFSPECS: a
-non-empty list of git refspec strings (else TYPE-ERROR).
+destination ref, OLD the id `git ls-remote` showed before the push where the
+push goes to, the remote's push URL, NEW the full commit id of the source, NIL
+for a deletion). REFSPECS: a non-empty list of git refspec strings (else
+TYPE-ERROR).
 
 Rewriting or deleting a remote ref needs PERMIT-FORCE-P, asked with the
 destination DST as written in the refspec (the full ref when no refspec names
@@ -371,6 +418,10 @@ it: a pattern, `:`, HEAD, a configured mapping):
 - `:DST` not permitted signals PUSH-REJECTED before anything is pushed;
   permitted, it deletes with a lease on the id seen.
 
+A remote with several push URLs gets the push at each; a ref is listed once,
+OLD from the first. A ref with different ids there is not forced or deleted,
+permitted or not: PUSH-REJECTED without a restart.
+
 Other failures, a refspec that matches nothing included, signal
 GIT-COMMAND-ERROR. PROGRESS as in CLONE-REPOSITORY."
   (check-type store git-store)
@@ -381,41 +432,50 @@ GIT-COMMAND-ERROR. PROGRESS as in CLONE-REPOSITORY."
                          (remove-if-not (lambda (spec) (uiop:string-prefix-p "+" spec))
                                         refspecs)))
          (specs (mapcar #'%unforced refspecs))
-         (deleted (mapcar #'%refspec-destination (remove-if-not #'%deletion-p specs)))
-         (seen (%ls-remote store remote)))
-    (dolist (dst deleted)
-      (unless (rev:permit-force-p store dst)
-        (error 'push-rejected :remote remote :ref (%seen-ref seen dst)
-                              :reason "deletion not permitted")))
-    (let* ((pushed (%explicit-refspecs store remote specs))
-           (entries (when pushed
-                      (%push-once store remote pushed progress
-                                  (mapcar (lambda (dst) (%lease seen (%seen-ref seen dst)))
-                                          deleted))))
-           (rejected (remove :rejected entries :key #'first :test-not #'eq))
-           (forcible (and rejected (%forcible-p store specs rejected))))
-      (labels ((updates (entries)
-                 (loop for e in entries
-                       unless (eq (first e) :rejected)
-                         collect (%push-update store seen e)))
-               (force ()
-                 (let* ((again (%push-once store remote (mapcar #'%entry-refspec rejected)
-                                           progress
-                                           (mapcar (lambda (e) (%lease seen (third e)))
-                                                   rejected)))
-                        (still (find :rejected again :key #'first)))
-                   (when still (%rejected-error remote still))
-                   (loop for e in entries
-                         if (eq (first e) :rejected)
-                           append (updates (remove (third e) again
-                                                   :key #'third :test-not #'string=))
-                         else
-                           collect (%push-update store seen e)))))
-        (cond ((null rejected) (updates entries))
-              ((and forcible (every (lambda (e) (%force-asked-p forced e)) rejected))
-               (force))
-              (t (restart-case (%rejected-error remote (first rejected))
-                   (rev:force ()
-                     :test (lambda (c) (declare (ignore c)) forcible)
-                     :report "Push the rejected refs again with --force-with-lease on the ids seen."
-                     (force)))))))))
+         (written-deleted (mapcar #'%refspec-destination
+                                  (remove-if-not #'%deletion-p specs))))
+    (multiple-value-bind (seen differing) (%pushed-ids store remote)
+      (flet ((differing-p (ref) (find ref differing :test #'string=))
+             (lease (ref) (%lease seen ref))
+             (refuse-differing (ref)
+               (%rejected-error remote ref "the push URLs have different ids for it")))
+        (let* ((deleted (mapcar (lambda (dst) (%seen-ref seen differing dst)) written-deleted))
+               (pushed (progn
+                         (loop for dst in written-deleted
+                               for ref in deleted
+                               unless (rev:permit-force-p store dst)
+                                 do (%rejected-error remote ref "deletion not permitted")
+                               when (differing-p ref)
+                                 do (refuse-differing ref))
+                         (%explicit-refspecs store remote specs)))
+               (entries (when pushed
+                          (%push-once store remote pushed progress (mapcar #'lease deleted))))
+               (rejected (remove :rejected entries :key #'first :test-not #'eq))
+               (permitted (and rejected (%forcible-p store specs rejected)))
+               (unsettled (find-if #'differing-p rejected :key #'third)))
+          (labels ((updates (entries)
+                     (loop for e in entries
+                           unless (eq (first e) :rejected)
+                             collect (%push-update store seen e)))
+                   (force ()
+                     (let* ((again (%push-once store remote (mapcar #'%entry-refspec rejected)
+                                               progress
+                                               (mapcar (lambda (e) (lease (third e))) rejected)))
+                            (still (find :rejected again :key #'first)))
+                       (when still (%rejected-error remote (third still) (fourth still)))
+                       (loop for e in entries
+                             if (eq (first e) :rejected)
+                               append (updates (remove (third e) again
+                                                       :key #'third :test-not #'string=))
+                             else
+                               collect (%push-update store seen e)))))
+            (cond ((null rejected) (updates entries))
+                  ((and permitted unsettled) (refuse-differing (third unsettled)))
+                  ((and permitted (every (lambda (e) (%force-asked-p forced e)) rejected))
+                   (force))
+                  (t (destructuring-bind (ref reason) (cddr (first rejected))
+                       (restart-case (%rejected-error remote ref reason)
+                         (rev:force ()
+                           :test (lambda (c) (declare (ignore c)) permitted)
+                           :report "Push the rejected refs again with --force-with-lease on the ids seen."
+                           (force))))))))))))
