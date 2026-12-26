@@ -294,6 +294,71 @@
           (git:push-remote s :refspecs '("+refs/heads/*:refs/heads/*")))
         (ok (equal '("refs/heads/main") asked))))))
 
+(defmacro with-push-repository ((src remote other old new ahead) &body body)
+  "WITH-DIVERGED-REMOTE plus OTHER, a bare repository whose main is at AHEAD, one
+commit past OLD that neither SRC's remote-tracking refs nor REMOTE have."
+  `(with-diverged-remote (,src ,remote ,old ,new)
+     (with-test-repo (,other :bare t)
+       (git* ,src (list "checkout" "-q" "--detach" ,old))
+       (put-file ,src "f.txt" (lines "ff"))
+       (let ((,ahead (commit-all ,src "ahead" :at (+ +t0+ 600))))
+         (git* ,src (list "push" "-q" (file-url ,other) (format nil "~a:refs/heads/main" ,ahead)))
+         (git* ,src (list "checkout" "-q" "main"))
+         ,@body))))
+
+(deftest push-remote-push-url
+  (with-push-repository (src remote other old new ahead)
+    (git* src (list "config" "remote.origin.pushurl" (file-url other)))
+    (git* src (list "push" "-q" (file-url other) (format nil "~a:refs/heads/side" ahead)))
+    (with-store (s src)
+      (ok-refused s other '("main") ahead))
+    (with-store (s src :permit-force t)
+      (testing "the lease and OLD come from the repository pushed to"
+        (ok (update= (first (git:push-remote s :refspecs '("+main")))
+                     "refs/heads/main" ahead new :forced)))
+      (testing "a ref only that repository has is deleted"
+        (ok (update= (first (git:push-remote s :refspecs '(":side")))
+                     "refs/heads/side" ahead nil :deleted))))
+    (ok (equal new (remote-ref other "refs/heads/main")))
+    (ok (null (remote-ref other "refs/heads/side")))
+    (ok (equal old (remote-ref remote "refs/heads/main")) "the fetch URL is untouched")))
+
+(deftest push-remote-several-push-urls
+  (with-push-repository (src remote other old new ahead)
+    (git* src (list "config" "--add" "remote.origin.pushurl" (file-url remote)))
+    (git* src (list "config" "--add" "remote.origin.pushurl" (file-url other)))
+    (with-store (s src :permit-force t)
+      (testing "different ids: neither forced nor deleted"
+        (dolist (refspec '("main" "+main" ":main"))
+          (let ((c (handler-case (progn (git:push-remote s :refspecs (list refspec)) nil)
+                     (git:push-rejected (c) c))))
+            (ok c (format nil "~s is rejected" refspec))
+            (ok (and c (search "push URLs" (git:push-rejected-reason c))))))
+        (ok (null (block no-restart
+                    (handler-bind ((git:push-rejected
+                                     (lambda (c)
+                                       (return-from no-restart (find-restart 'rev:force c)))))
+                      (git:push-remote s :refspecs '("main"))))))
+        (ok (equal old (remote-ref remote "refs/heads/main")))
+        (ok (equal ahead (remote-ref other "refs/heads/main"))))
+      (testing "a new ref goes to both, listed once"
+        (let ((updates (git:push-remote s :refspecs '("main:refs/heads/fresh"))))
+          (ok (= 1 (length updates)))
+          (ok (update= (first updates) "refs/heads/fresh" nil new :new)))
+        (ok (equal new (remote-ref remote "refs/heads/fresh")))
+        (ok (equal new (remote-ref other "refs/heads/fresh"))))
+      (testing "the same id everywhere: forced and deleted on both"
+        (git* src (list "push" "-q" (file-url remote) (format nil "~a:refs/heads/main" ahead)))
+        (let ((updates (git:push-remote s :refspecs '("+main" ":fresh"))))
+          (ok (= 2 (length updates)))
+          (ok (update= (find-update "refs/heads/main" updates)
+                       "refs/heads/main" ahead new :forced))
+          (ok (update= (find-update "refs/heads/fresh" updates)
+                       "refs/heads/fresh" new nil :deleted)))
+        (dolist (repo (list remote other))
+          (ok (equal new (remote-ref repo "refs/heads/main")))
+          (ok (null (remote-ref repo "refs/heads/fresh"))))))))
+
 ;;; ---- progress ----------------------------------------------------------
 
 (deftest remote-progress
