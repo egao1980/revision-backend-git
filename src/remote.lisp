@@ -99,11 +99,11 @@ end at CR or LF)."
 
 (defun %remote-run (program env directory args progress &key (ok '(0)))
   "%RUN-GIT-PROGRAM, then PROGRESS (NIL or a function) over its stderr →
-(values stdout exit-code). The one seam for a later streaming runner."
+(values stdout exit-code stderr). The one seam for a later streaming runner."
   (multiple-value-bind (out code err)
       (%run-git-program program env directory args :ok ok)
     (%report-progress err progress)
-    (values out code)))
+    (values out code err)))
 
 (defun %porcelain-status (flag)
   "git's --porcelain flag character → status keyword (:REJECTED for `!`), or
@@ -138,8 +138,9 @@ REVISION-ERROR."
 
 (defun %parse-push-porcelain (stdout)
   "Pure: `git push --porcelain` STDOUT → list of (status from to reason), one
-per ref line (`To …` and `Done` skipped). FROM is \"\" for a deletion, REASON
-the text in the last parentheses of the summary (NIL when none)."
+per ref line (`To …` and `Done` skipped). FROM is \"\" for a deletion (git
+prints `(delete)` for a rejected one), REASON the text in the last
+parentheses of the summary (NIL when none)."
   (loop for raw in (%lines stdout)
         for line = (%strip-cr raw)
         for tab = (position #\Tab line)
@@ -152,7 +153,10 @@ the text in the last parentheses of the summary (NIL when none)."
                          (close (position #\) summary :from-end t))
                          (open (and close (position #\( summary :end close :from-end t))))
                     (unless (and status colon) (%porcelain-error line))
-                    (list status (subseq spec 0 colon) (subseq spec (1+ colon))
+                    (list status
+                          (let ((from (subseq spec 0 colon)))
+                            (if (string= from "(delete)") "" from))
+                          (subseq spec (1+ colon))
                           (if open
                               (subseq summary (1+ open) close)
                               (let ((s (string-trim '(#\Space) summary)))
@@ -170,12 +174,27 @@ lines skipped)."
             (unless (uiop:string-suffix-p ref "^{}")
               (setf (gethash ref table) (subseq line 0 tab)))))))))
 
+(defun %unforced (refspec)
+  "REFSPEC without its leading `+`s: git never forces it on its own."
+  (string-left-trim "+" refspec))
+
 (defun %refspec-destination (refspec)
-  "The destination of REFSPEC as written: leading `+` stripped, then the text
-after the last `:` (the whole when there is none)."
-  (let* ((spec (string-left-trim "+" refspec))
-         (colon (position #\: spec :from-end t)))
-    (if colon (subseq spec (1+ colon)) spec)))
+  "The destination of the %UNFORCED REFSPEC as written: the text after the
+last `:` (the whole when there is none)."
+  (let ((colon (position #\: refspec :from-end t)))
+    (if colon (subseq refspec (1+ colon)) refspec)))
+
+(defun %deletion-p (refspec)
+  "True when the %UNFORCED REFSPEC deletes its destination (`:DST`; a lone `:`
+pushes the matching branches)."
+  (and (> (length refspec) 1) (char= (char refspec 0) #\:)))
+
+(defun %seen-ref (seen written)
+  "The full ref in the %LS-REMOTE table SEEN that WRITTEN names, or WRITTEN."
+  (or (find-if (lambda (full) (nth-value 1 (gethash full seen)))
+               (mapcar (lambda (prefix) (concatenate 'string prefix written))
+                       '("" "refs/" "refs/tags/" "refs/heads/")))
+      written))
 
 (defun %destination-matches-p (written full)
   (or (string= written full)
@@ -183,16 +202,35 @@ after the last `:` (the whole when there is none)."
       (string= full (concatenate 'string "refs/tags/" written))))
 
 (defun %forcible-p (store refspecs rejected)
-  "True when every rejected entry's full destination has a refspec in
-REFSPECS whose written destination PERMIT-FORCE-P allows."
+  "True when PERMIT-FORCE-P allows every rejected entry: asked with the
+destination as written in the %UNFORCED REFSPECS, or with the full ref when no
+refspec names it (a pattern, `:`, HEAD, a configured mapping)."
   (every (lambda (entry)
-           (let ((to (third entry)))
-             (some (lambda (spec)
-                     (let ((dst (%refspec-destination spec)))
-                       (and (%destination-matches-p dst to)
-                            (rev:permit-force-p store dst))))
-                   refspecs)))
+           (let* ((to (third entry))
+                  (written (remove-if-not (lambda (dst) (%destination-matches-p dst to))
+                                          (mapcar #'%refspec-destination refspecs))))
+             (some (lambda (dst) (rev:permit-force-p store dst))
+                   (or written (list to)))))
          rejected))
+
+(defun %pattern-matches-p (pattern full)
+  "PATTERN (a ref name, at most one `*`) names the ref FULL."
+  (let ((star (position #\* pattern)))
+    (if star
+        (and (>= (length full) (1- (length pattern)))
+             (uiop:string-prefix-p (subseq pattern 0 star) full)
+             (uiop:string-suffix-p full (subseq pattern (1+ star))))
+        (%destination-matches-p pattern full))))
+
+(defun %force-asked-p (forced entry)
+  "True when one of the %UNFORCED refspecs FORCED (written with `+`) covers the
+rejected ENTRY."
+  (destructuring-bind (from to) (subseq entry 1 3)
+    (some (lambda (spec)
+            (or (string= spec ":")
+                (%pattern-matches-p (%refspec-destination spec) to)
+                (and (not (find #\: spec)) (%pattern-matches-p spec from))))
+          forced)))
 
 (defun %push-update (store seen entry)
   "REMOTE-UPDATE for one accepted %PARSE-PUSH-PORCELAIN ENTRY."
@@ -205,20 +243,54 @@ REFSPECS whose written destination PERMIT-FORCE-P allows."
            (%rev-parse-verify store from)))
      status)))
 
-(defun %push-once (store remote refspecs progress leases)
-  "One `git push --porcelain` → list of %PARSE-PUSH-PORCELAIN entries. Exit
-0 or 1 (some ref rejected) accepted."
-  (%parse-push-porcelain
-   (%remote-run (%git-store-program store) (%git-store-env store)
-                (%store-directory store)
-                (append (list "push" "--porcelain")
-                        (%progress-args progress)
-                        (mapcar (lambda (lease)
-                                  (format nil "--force-with-lease=~a" lease))
-                                leases)
-                        (list "--" remote)
-                        refspecs)
-                progress :ok '(0 1))))
+(defun %push-once (store remote refspecs progress leases &key dry-run)
+  "One `git push --porcelain` → list of %PARSE-PUSH-PORCELAIN entries. Exit 1
+is accepted when a ref was rejected; without one (a source that matches
+nothing, deleting an absent ref) it is a GIT-COMMAND-ERROR."
+  (let ((args (append (list "push" "--porcelain")
+                      ;; the pre-push hook runs once, for the real push
+                      (when dry-run (list "--dry-run" "--no-verify"))
+                      (%progress-args progress)
+                      (mapcar (lambda (lease)
+                                (format nil "--force-with-lease=~a" lease))
+                              leases)
+                      (list "--" remote)
+                      refspecs)))
+    (multiple-value-bind (out code err)
+        (%remote-run (%git-store-program store) (%git-store-env store)
+                     (%store-directory store) args progress :ok '(0 1))
+      (let ((entries (%parse-push-porcelain out)))
+        (unless (or (eql code 0) (find :rejected entries :key #'first))
+          (error 'git-command-error :command args :exit-code code :stderr err))
+        entries))))
+
+(defun %push-mapping-p (store remote)
+  "True when git maps a refspec without `:` through a push refspec configured
+for REMOTE (`remote.REMOTE.push`, or the old $GIT_DIR/remotes/REMOTE file). A
+`+` there forces."
+  (or (eql 0 (nth-value 1 (%git store (list "config" "--get-all"
+                                            (format nil "remote.~a.push" remote))
+                                :ok '(0 1))))
+      (and (notany (lambda (c) (find c "/\\:")) remote)
+           (probe-file (merge-pathnames
+                        (uiop:parse-native-namestring (concatenate 'string "remotes/" remote))
+                        (git-store-common-dir store)))
+           t)))
+
+(defun %entry-refspec (entry)
+  (format nil "~a:~a" (second entry) (third entry)))
+
+(defun %explicit-refspecs (store remote refspecs)
+  "REFSPECS, or, when a configured mapping would apply to one of them, the
+`FROM:TO` pairs a dry run resolves them to (NIL: nothing to push)."
+  (if (and (notevery (lambda (spec) (find #\: spec)) refspecs)
+           (%push-mapping-p store remote))
+      (mapcar #'%entry-refspec (%push-once store remote refspecs nil nil :dry-run t))
+      refspecs))
+
+(defun %lease (seen ref)
+  "The --force-with-lease value for the full REF: the id SEEN, or absent."
+  (format nil "~a:~a" ref (or (gethash ref seen) "")))
 
 (defun %rejected-error (remote entry)
   (error 'push-rejected :remote remote :ref (third entry)
@@ -284,46 +356,66 @@ destination ref, OLD the id `git ls-remote REMOTE` showed before the push,
 NEW the full commit id of the source, NIL for a deletion). REFSPECS: a
 non-empty list of git refspec strings (else TYPE-ERROR).
 
-A rejected ref signals PUSH-REJECTED; the remote keeps its id. Restart
-REVISION-PROTOCOL:FORCE, present only when (PERMIT-FORCE-P STORE DST) holds
-for the destination DST as written in the refspec of every rejected ref,
-pushes the rejected refs again with --force-with-lease=REF:ID (ID the one
-seen by ls-remote) and returns the list with them :FORCED; a rejection on
-that retry signals PUSH-REJECTED again, without a restart. Other failures
-signal GIT-COMMAND-ERROR. PROGRESS as in CLONE-REPOSITORY."
+Rewriting or deleting a remote ref needs PERMIT-FORCE-P, asked with the
+destination DST as written in the refspec (the full ref when no refspec names
+it: a pattern, `:`, HEAD, a configured mapping):
+
+- A rejected ref signals PUSH-REJECTED; the remote keeps its id. Restart
+  REVISION-PROTOCOL:FORCE, present only when every rejected ref is permitted,
+  pushes the rejected refs again with --force-with-lease=REF:ID (ID the one
+  seen by ls-remote) and returns the list with them :FORCED; a rejection on
+  that retry signals PUSH-REJECTED again, without a restart.
+- `+SRC:DST` is pushed without the `+`. Rejected and permitted, it is forced
+  as FORCE does, with no condition; not permitted, it is PUSH-REJECTED. A `+`
+  in the remote's configured push refspecs never forces.
+- `:DST` not permitted signals PUSH-REJECTED before anything is pushed;
+  permitted, it deletes with a lease on the id seen.
+
+Other failures, a refspec that matches nothing included, signal
+GIT-COMMAND-ERROR. PROGRESS as in CLONE-REPOSITORY."
   (check-type store git-store)
   (check-type remote string)
   (check-type refspecs (satisfies %nonempty-string-list-p))
   (check-type progress (or null function))
-  (let* ((seen (%ls-remote store remote))
-         (entries (%push-once store remote refspecs progress nil))
-         (rejected (remove :rejected entries :key #'first :test-not #'eq)))
-    (flet ((updates (entries)
-             (loop for e in entries
-                   unless (eq (first e) :rejected)
-                     collect (%push-update store seen e))))
-      (if (null rejected)
-          (updates entries)
-          (let ((forcible (%forcible-p store refspecs rejected)))
-            (restart-case (error 'push-rejected :remote remote :ref (third (first rejected))
-                                                :reason (or (fourth (first rejected)) "rejected"))
-              (rev:force ()
-                :test (lambda (c) (declare (ignore c)) forcible)
-                :report "Push the rejected refs again with --force-with-lease on the ids seen."
-                (let* ((again (%push-once
-                               store remote
-                               (mapcar (lambda (e) (format nil "~a:~a" (second e) (third e)))
-                                       rejected)
-                               progress
-                               (mapcar (lambda (e)
-                                         (format nil "~a:~a" (third e)
-                                                 (or (gethash (third e) seen) "")))
-                                       rejected)))
-                       (still (find :rejected again :key #'first)))
-                  (when still (%rejected-error remote still))
-                  (loop for e in entries
-                        if (eq (first e) :rejected)
-                          append (updates (remove (third e) again
-                                                  :key #'third :test-not #'string=))
-                        else
-                          collect (%push-update store seen e))))))))))
+  (let* ((forced (mapcar #'%unforced
+                         (remove-if-not (lambda (spec) (uiop:string-prefix-p "+" spec))
+                                        refspecs)))
+         (specs (mapcar #'%unforced refspecs))
+         (deleted (mapcar #'%refspec-destination (remove-if-not #'%deletion-p specs)))
+         (seen (%ls-remote store remote)))
+    (dolist (dst deleted)
+      (unless (rev:permit-force-p store dst)
+        (error 'push-rejected :remote remote :ref (%seen-ref seen dst)
+                              :reason "deletion not permitted")))
+    (let* ((pushed (%explicit-refspecs store remote specs))
+           (entries (when pushed
+                      (%push-once store remote pushed progress
+                                  (mapcar (lambda (dst) (%lease seen (%seen-ref seen dst)))
+                                          deleted))))
+           (rejected (remove :rejected entries :key #'first :test-not #'eq))
+           (forcible (and rejected (%forcible-p store specs rejected))))
+      (labels ((updates (entries)
+                 (loop for e in entries
+                       unless (eq (first e) :rejected)
+                         collect (%push-update store seen e)))
+               (force ()
+                 (let* ((again (%push-once store remote (mapcar #'%entry-refspec rejected)
+                                           progress
+                                           (mapcar (lambda (e) (%lease seen (third e)))
+                                                   rejected)))
+                        (still (find :rejected again :key #'first)))
+                   (when still (%rejected-error remote still))
+                   (loop for e in entries
+                         if (eq (first e) :rejected)
+                           append (updates (remove (third e) again
+                                                   :key #'third :test-not #'string=))
+                         else
+                           collect (%push-update store seen e)))))
+        (cond ((null rejected) (updates entries))
+              ((and forcible (every (lambda (e) (%force-asked-p forced e)) rejected))
+               (force))
+              (t (restart-case (%rejected-error remote (first rejected))
+                   (rev:force ()
+                     :test (lambda (c) (declare (ignore c)) forcible)
+                     :report "Push the rejected refs again with --force-with-lease on the ids seen."
+                     (force)))))))))

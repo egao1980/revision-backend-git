@@ -155,7 +155,7 @@
   (with-remote (src remote k)
     (put-file src "d.txt" (lines "dee"))
     (let ((c4 (commit-all src "fourth" :at (+ +t0+ 400))))
-      (with-store (s src)
+      (with-store (s src :permit-force (lambda (ref) (string= ref "refs/heads/side")))
         (let ((updates (git:push-remote s :refspecs '("main"))))
           (ok (= 1 (length updates)))
           (ok (update= (first updates) "refs/heads/main" (getf k :c3) c4 :fast-forward)
@@ -208,6 +208,91 @@
             (ok (update= (first updates) "refs/heads/main" c4 c5 :forced)
                 "FORCE retries with a lease on the id seen: :FORCED"))
           (ok (equal c5 (remote-ref remote "refs/heads/main"))))))))
+
+;;; #20: every way to rewrite or delete a remote ref asks PERMIT-FORCE-P.
+
+(defmacro with-diverged-remote ((src remote old new) &body body)
+  "WITH-REMOTE whose main is at OLD, while SRC's main diverged to NEW."
+  (let ((k (gensym "IDS")))
+    `(with-remote (,src ,remote ,k)
+       (git* ,src (list "reset" "-q" "--hard" (getf ,k :c2)))
+       (put-file ,src "e.txt" (lines "ee"))
+       (let ((,old (getf ,k :c3))
+             (,new (commit-all ,src "diverged" :at (+ +t0+ 500))))
+         (declare (ignorable ,old ,new))
+         ,@body))))
+
+(defun ok-refused (store remote refspecs old)
+  "REFSPECS signal PUSH-REJECTED without FORCE; the remote's main stays OLD."
+  (let ((c nil))
+    (ok (not (member 'rev:force
+                     (restart-names-in 'git:push-rejected
+                                       (lambda ()
+                                         (handler-bind ((git:push-rejected (lambda (x) (setf c x))))
+                                           (git:push-remote store :refspecs refspecs))))))
+        (format nil "~s: no FORCE restart" refspecs))
+    (ok (typep c 'git:push-rejected) (format nil "~s: PUSH-REJECTED" refspecs))
+    (ok (and c (equal "refs/heads/main" (git:push-rejected-ref c)))
+        (format nil "~s: names the full ref" refspecs))
+    (ok (equal old (remote-ref remote "refs/heads/main"))
+        (format nil "~s: the remote is unchanged" refspecs))))
+
+(deftest push-remote-forcing-refspecs-need-the-permit
+  (with-diverged-remote (src remote old new)
+    (with-store (s src)
+      (dolist (refspecs '(("+main") ("+main:main") ("+main:refs/heads/main") ("++main")
+                          ("+HEAD") ("+:") ("+refs/heads/*:refs/heads/*")
+                          (":main") (":refs/heads/main") ("+:main") ("+:refs/heads/main")))
+        (ok-refused s remote refspecs old))
+      (testing "a refused deletion stops the whole push"
+        (ok-refused s remote '("main:refs/heads/side" ":main") old)
+        (ok (null (remote-ref remote "refs/heads/side")))))
+    (with-store (s src :permit-force (lambda (ref) (string= ref "side")))
+      (ok-refused s remote '("+main") old)
+      (ok-refused s remote '(":main") old))))
+
+(deftest push-remote-options-are-not-refspecs
+  (with-diverged-remote (src remote old new)
+    (with-store (s src :permit-force t)
+      (dolist (refspecs '(("--force" "main") ("-f" "main") ("--mirror") ("--all")
+                          ("--delete" "main") ("-d" "main") ("--prune" "main")
+                          ("no-such-branch")))
+        (ok (signals (git:push-remote s :refspecs refspecs) 'git:git-command-error)
+            (format nil "~s: git refuses it as a refspec" refspecs)))
+      (ok (signals (git:push-remote s :remote "--mirror" :refspecs '("main"))
+                   'git:git-command-error)
+          "nor is REMOTE an option")
+      (ok (equal old (remote-ref remote "refs/heads/main"))))))
+
+(deftest push-remote-configured-force-needs-the-permit
+  (with-diverged-remote (src remote old new)
+    (git* src (list "config" "remote.origin.push" "+refs/heads/*:refs/heads/*"))
+    (with-store (s src)
+      (ok-refused s remote '("main") old)
+      (ok-refused s remote '("HEAD") old))
+    (testing "a configured mapping still picks the destination"
+      (git* src (list "config" "remote.origin.push" "+refs/heads/*:refs/for/*"))
+      (with-store (s src)
+        (let ((updates (git:push-remote s :refspecs '("main"))))
+          (ok (= 1 (length updates)))
+          (ok (update= (first updates) "refs/for/main" nil new :new))))
+      (ok (equal old (remote-ref remote "refs/heads/main"))))))
+
+(deftest push-remote-permitted-force
+  (dolist (refspec '("+main" "+HEAD" "+:" "+refs/heads/*:refs/heads/*"))
+    (with-diverged-remote (src remote old new)
+      (with-store (s src :permit-force t)
+        (let ((updates (git:push-remote s :refspecs (list refspec))))
+          (ok (= 1 (length updates)))
+          (ok (update= (first updates) "refs/heads/main" old new :forced)
+              (format nil "~s with the permit forces, no condition" refspec)))
+        (ok (equal new (remote-ref remote "refs/heads/main"))))))
+  (testing "PERMIT-FORCE-P gets the full ref when no refspec names it"
+    (with-diverged-remote (src remote old new)
+      (let ((asked '()))
+        (with-store (s src :permit-force (lambda (ref) (push ref asked) t))
+          (git:push-remote s :refspecs '("+refs/heads/*:refs/heads/*")))
+        (ok (equal '("refs/heads/main") asked))))))
 
 ;;; ---- progress ----------------------------------------------------------
 
